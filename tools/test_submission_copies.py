@@ -14,6 +14,8 @@ prepare = events[prepare_start:events.index('- (BOOL)nvmtlSubmitAhead', prepare_
 ahead = events[events.index('- (BOOL)nvmtlSubmitAhead'):events.index('static void nvmtl_gsub_ahead_pass1(void);')]
 advance = events[events.index('- (BOOL)nvmtlAdvancePart'):events.index('- (void)nvmtlSubmitWithEvents')]
 ws = events[events.index('static const void *const nvmtl_ws_marks_key'):events.index('static void nvmtl_surface_finish_writes(')]
+removed_start = events.index('static NSError *nvmtl_device_removed_error(void)')
+removed_error = events[removed_start:events.index('\n}\n', removed_start) + 3]
 objects = (root / 'plugin/NVMTLObjects.m').read_text()
 shared_copy_start = objects.index('static inline BOOL nvmtl_shared_host_copy(')
 shared_copy = objects[shared_copy_start:objects.index('\n}', shared_copy_start) + 2]
@@ -161,6 +163,8 @@ static _Atomic unsigned long long gsub_inflight, gsub_peak, gsub_ahead, gEvFold,
 static NSMutableArray *nvmtl_quarantined_parts;
 static unsigned begins, waits, finishes, scheduled;
 static int submitResult; static BOOL allocationFails;
+static BOOL deviceRemoved;
+static int nvmtl_vk_device_removed(void) { return deviceRemoved; }
 static unsigned char *testGPU; static unsigned char expectedPixel, writtenPixel;
 static int nvmtl_gsub_cap(void) { return 8; }
 static BOOL nvmtl_evfold_on(void) { return NO; }
@@ -388,6 +392,15 @@ int main(void) { @autoreleasepool {
     assert([cb nvmtlAdvancePart] && !cb->_executionDone && [events isEqual:@[@"o1:0"]]);
     assert([cb nvmtlAdvancePart] && cb->_executionDone && [events isEqual:(@[@"o1:0",@"o1:0"])] && !dirtyCalls);
     CFRelease(shared); CFRelease(other);
+    // Device loss completes the buffer with a Metal error and leaves its writes unreported.
+    submitResult=-2; deviceRemoved=YES; expectedPixel=cpu[0];
+    const unsigned copiesBeforeLoss=downloads, signalsBeforeLoss=event->signals;
+    cb=makeCommand(resources,event);
+    assert([cb nvmtlAdvancePart] && cb->_executionDone);
+    assert([cb->_cbError.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+           cb->_cbError.code==MTLCommandBufferErrorDeviceRemoved);
+    assert(downloads==copiesBeforeLoss && event->signals==signalsBeforeLoss);
+    deviceRemoved=NO;
     printf("PASS (kernel half %s): production submission ordering, failed-submit isolation, event publication, host-pointer "
            "hold / ahead finish, WindowServer marks: %s\n", half?"present":"absent",
            half?"held until every write in flight landed (same buffer, overlapping buffers, failed writer), released "
@@ -403,7 +416,7 @@ with tempfile.TemporaryDirectory() as directory:
                     '-framework', 'Metal', str(path / 'test.m'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True)
 
-    (path / 'submission.m').write_text(fixture + access + '\n' + shared_copy + '\n' + helper + sync + submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance + submission_checks)
+    (path / 'submission.m').write_text(fixture + access + '\n' + shared_copy + '\n' + helper + sync + removed_error + submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance + submission_checks)
     subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-framework', 'Foundation', '-framework', 'IOSurface',
                     '-framework', 'Metal', str(path / 'submission.m'), '-o', str(path / 'submission')], check=True)
     for half in ('1', '0'):

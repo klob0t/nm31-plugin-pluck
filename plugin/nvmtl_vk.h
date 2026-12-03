@@ -137,7 +137,6 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint8_t db_on, host_copy_untracked;
                  uint16_t compute_encoders;
                  float db_lo, db_hi;
-                 int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
 void nvmtl_vk_get_host_copy_bindings(const nvk_cmdbuf *c, unsigned encoders, nvmtl_host_copy_bindings *out);
 void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t index);
@@ -211,6 +210,7 @@ int  nvmtl_vk_depth_create(uint32_t w, uint32_t h, nvk_image *out);
 void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare);
 int  nvmtl_vk_queue_create(nvk_queue *out);
 int  nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out);
+int  nvmtl_vk_device_removed(void);
 int  nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4]);
 int  nvmtl_vk_cmd_begin_render_ex(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load);
 int  nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve);

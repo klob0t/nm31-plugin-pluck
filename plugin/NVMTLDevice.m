@@ -237,8 +237,72 @@ static bool nvmtl_accel_armed(void)
     if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) != 0) return false;
     return v != 0;
 }
+#include <crt_externs.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <libgen.h>
+#include <mach/mach_vm.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include "nvmtl_fd_token.h"
+#include "nvmtl_rebind_import.h"
+// The kernel finds an RM connection by (pid, bound fd number), first match winning. The video libraries close such a
+// handle before their connection is gone, so a decoder opening while another one tears down could be given the same
+// number and send its RM calls to the dying connection: Firefox tears its HEVC probe session down on another thread
+// while it creates the VP9 one, and the VP9 channel's DMA map failed ("vp9dec: channel failed", -12911) in every
+// run. Handles take numbers from a rotating window in the upper half of the descriptor table instead, so a number
+// returns only after the rest of the window was used. Unchanged when the window cannot be used.
+static int nvmtl_codec_token_fd(int fd, int flags)
+{
+    const int saved = errno;
+    struct rlimit rl;
+    if (fd < 0 || getrlimit(RLIMIT_NOFILE, &rl) || rl.rlim_cur < 128) { errno = saved; return fd; }
+    const int top = rl.rlim_cur > 4096 ? 4096 : (int)rl.rlim_cur, base = top / 2;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int next;
+    pthread_mutex_lock(&lock);
+    if (next < base || next >= top) next = base;
+    for (int tries = 0; tries < 2; tries++) {
+        const int moved = fcntl(fd, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, next);
+        if (moved >= base && moved < top) {
+            // F_DUPFD may skip occupied descriptors. Advance beyond the actual
+            // result, otherwise the next open can immediately reuse that result.
+            next = moved + 1;
+            close(fd);
+            fd = moved;
+            break;
+        }
+        if (moved >= 0) close(moved);
+        if (next == base) break;
+        next = base;
+    }
+    pthread_mutex_unlock(&lock);
+    errno = saved;
+    return fd;
+}
+// The NVDEC/NVENC libraries carry an older copy of NVK's RM bridge, which opens /dev/null read-write only to own a handle
+// number (bound to the bridge connection, then closed; never read or written). Gecko's RDD sandbox allows no
+// /dev/null access at all, so StartSession failed ("nvd264: open /dev/nvidiactl failed") and VideoToolbox fell
+// back to software. Give those opens the same read-only null or pipe-end handle NVK's ICD gets. Every other path,
+// mode or error keeps open()'s own result; /dev/null handles get a token number (above).
+static int nvmtl_codec_open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = (mode_t)va_arg(args, int); va_end(args); }
+    int fd = open(path, flags, mode);
+    const int access_mode = flags & O_ACCMODE;
+    const bool token = path && !strcmp(path, "/dev/null") && !(flags & ~(O_ACCMODE | O_CLOEXEC))
+        && (access_mode == O_RDONLY || access_mode == O_RDWR);
+    if (fd >= 0) return token ? nvmtl_codec_token_fd(fd, flags) : fd;
+    if (!token || (errno != EACCES && errno != EPERM)) return fd;
+    return nvmtl_codec_token_fd(nvmtl_icd_open(path, O_RDONLY | (flags & O_CLOEXEC)), flags);
+}
+static void nvmtl_codec_sandbox_handles(const void *inside, const char *path)
+{
+    int rb = nvmtl_rebind_import(inside, "_open", (void *)nvmtl_codec_open);
+    if (rb <= 0) nvlog("video: sandbox handle fallback missing: _open not rebound in %s (%d)", path, rb);
+}
 // The video libraries tile and untile frames in the Blackwell (GB20x) layout. Earlier GPUs' NVDEC/NVENC use the classic
 // one: on an RTX 3070 Laptop (issue #65, measured against Apple's software codecs) H.264 decode showed shifted macroblock
 // rows and a green stripe, and both encoders produced torn pictures. The decoder's only difference is its untiling mode
@@ -329,6 +393,57 @@ static bool nvmtl_is_decode_service(const char *me)
 {
     return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
 }
+// Gecko (Firefox, Zen, LibreWolf...) decodes media in child processes started as
+// `plugin-container ... -parentPid <pid> ... <type>`, with the process type as the last argument.
+// RDD is the media decoder; the GPU process decodes there when Gecko is configured to.
+// Gecko's CheckArg (toolkit/xre/CmdLineAndEnvUtils.h) removes every flag it consumes from argv by shifting the
+// pointer array, so by the time VideoToolbox maps this bundle *_NSGetArgv() no longer holds -parentPid or the
+// process type (measured in Zen's RDD: no decoder registered, sandbox on or off). The strings stay where exec put
+// them, one after another from argv[0], and argc is main's unchanged count. Walk those strings, bounded by the
+// memory region that holds them (the leaf mapping: a shared-cache submap reports as one readable entry even where
+// parts are PROT_NONE) so a rewritten argv[0] cannot send the walk into unmapped memory.
+// Returns 1 for RDD, 2 for the GPU process, 0 otherwise.
+static int nvmtl_gecko_decoder_process_type(void)
+{
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    if (!argv || argc < 3 || argc > 4096 || !argv[0]) return 0;
+    const mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)argv[0];
+    mach_vm_address_t region = at;
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    for (;;) {
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        region = at;
+        if (mach_vm_region_recurse(mach_task_self_, &region, &size, &depth, (vm_region_recurse_info_t)&info,
+                                   &count) != KERN_SUCCESS || region > at) return 0;
+        if (!info.is_submap) break;
+        if (++depth > 8) return 0;
+    }
+    if (!(info.protection & VM_PROT_READ) || !size || size > UINTPTR_MAX - region || at >= region + size) return 0;
+    const char *p = argv[0], *end = (const char *)(uintptr_t)(region + size), *type = NULL;
+    bool child = false, parent = false;
+    for (int i = 0; i < argc; i++) {
+        if (p >= end) return 0;
+        size_t n = strnlen(p, (size_t)(end - p));
+        if (p + n >= end) return 0;                         // unterminated within the region: not exec's strings
+        if (parent) {
+            unsigned long value = 0;
+            if (!n || n > 10) return 0;
+            for (size_t k = 0; k < n; ++k) {
+                if (p[k] < '0' || p[k] > '9' || value > (2147483647ul - (unsigned)(p[k] - '0')) / 10) return 0;
+                value = value * 10 + (unsigned)(p[k] - '0');
+            }
+            if (!value) return 0;
+            child = true; parent = false;
+        } else if (i > 0 && i < argc - 2 && !strcmp(p, "-parentPid")) parent = true;
+        type = p;
+        p += n + 1;
+    }
+    if (!child || !type) return 0;
+    return !strcmp(type, "rdd") ? 1 : !strcmp(type, "gpu") ? 2 : 0;
+}
 // Apple's sandboxed apps (Safari's WebKit GPU process, QuickTime Player, Preview) hand decoding to VTDecoderXPCService,
 // where the decoder is registered; inside them the in-process registration fails on the sandbox (#349). Chromium and
 // Electron decode in their own GPU process and ask VideoToolbox for a hardware decoder there, so skipping it left
@@ -363,6 +478,7 @@ static void nvmtl_nvdec_register(void)
         if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVDecH264_CreateInstance");
         if (!fac) { nvlog("nvdec: %s has no NVDecH264_CreateInstance", path); return; }
+        nvmtl_codec_sandbox_handles(fac, path);
         NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.avc.nvdec",
                                 @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
@@ -403,6 +519,7 @@ static void nvmtl_nvenc_register(void)
         if (!h) { nvlog("nvenc: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVEncH264_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
+        nvmtl_codec_sandbox_handles(fac, path);
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.avc.nvenc", @"NVIDIA NVENC H.264");
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
@@ -497,14 +614,16 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) { nvlog("nvencvt: dlopen %s FAILED: %s", path, dlerror()); return; }
         typedef int32_t (*RegFn)(int);
-        const char *entry = decodersOnly ? "NVEncVT_RegisterDecoders" : "NVEncVT_Register";
+        const bool decOnly = decodersOnly || nvmtl_gecko_decoder_process_type() == 1;
+        const char *entry = decOnly ? "NVEncVT_RegisterDecoders" : "NVEncVT_Register";
         RegFn r = (RegFn)dlsym(h, entry);
         if (!r) { nvlog("nvencvt: %s has no %s", path, entry); return; }
+        nvmtl_codec_sandbox_handles((const void *)r, path);
         int rating = 1100;                           // above our own 1000, so the opt-in one wins where it is asked for
         const char *rv = getenv("NVMTL_NVENCVT_RATING");
         if (rv) { int v = atoi(rv); if (v > 0) rating = v; }
         int32_t st = r(rating);
-        nvlog("nvencvt: %s %s in %s (%s -> %d, rating %d, %s)", decodersOnly ? "decoders" : "codecs",
+        nvlog("nvencvt: %s %s in %s (%s -> %d, rating %d, %s)", decOnly ? "decoders" : "codecs",
               st ? "NOT registered" : "REGISTERED", me, entry, (int)st, rating, path);
     });
 }
@@ -531,6 +650,7 @@ static void nvmtl_nvdec_hevc_register(void)
         if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
         if (!fac) { nvlog("nvdec: %s has no NVDecHEVC_CreateInstance", path); return; }
+        nvmtl_codec_sandbox_handles(fac, path);
         NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.hevc.nvdec",
                                 @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
         int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
@@ -548,12 +668,18 @@ static void nvmtl_nvdec_hevc_register(void);
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
-    if (!nvmtl_is_decode_service(me)) return;
+    const bool decode_service = nvmtl_is_decode_service(me);
+    const int gecko_type = decode_service ? 0 : nvmtl_gecko_decoder_process_type();
+    if (!decode_service && !gecko_type) return;
     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
     if (getenv("NVMTL_NO_NVDEC")) return;
     // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
     // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // Gecko RDD is the exception: VideoToolbox loads this bundle inside RDD's first VTIsHardwareDecodeSupported('avc1')
+    // after copying its decoder list, so synchronous registration lets Firefox's immediate HEVC/VP9 probe sessions see them.
+    void (^work)(void) = ^{
+        if (gecko_type && !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
+            dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY | RTLD_GLOBAL);
         uint32_t dev = 0;
         io_iterator_t it = IO_OBJECT_NULL;
         if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
@@ -574,7 +700,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         char layout[32];
         if (nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)) g_video_blackwell = !strcmp(layout, "blackwell");
         else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
-        nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
+        nvlog("nvdec: %s, GPU 10de:%04x (%s): registering the decoders at load", gecko_type ? "Gecko decoder process" : "decode service", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
         nvmtl_nvdec_register();
         nvmtl_nvdec_hevc_register();
@@ -582,7 +708,9 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         // attributes, and in these clients the picture comes out green; libnvencvt reads the client's attributes. It is
         // rated above ours, so where it applies it is the one chosen.
         nvmtl_nvencvt_register(true);
-    });
+    };
+    if (gecko_type == 1) work();
+    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
 }
 static void nvmtl_nvenc_hevc_register(void)
 {
@@ -605,6 +733,7 @@ static void nvmtl_nvenc_hevc_register(void)
         if (!h) { nvlog("nvenc: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVEncHEVC_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncHEVC_CreateInstance", path); return; }
+        nvmtl_codec_sandbox_handles(fac, path);
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.hevc.nvenc", @"NVIDIA NVENC HEVC");
         int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: HEVC encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",

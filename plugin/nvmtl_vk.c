@@ -487,61 +487,7 @@ static long nvmtl_sysconf(int name)
     long page = getpagesize();
     return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
 }
-// Point one imported symbol of the image that holds `inside` at `repl` (its lazy and non-lazy pointers). Returns how
-// many pointers were changed. The driver's own dylib only: nothing else in the process is touched.
-static int nvmtl_rebind_import(const void *inside, const char *symbol, void *repl)
-{
-    Dl_info di;
-    if (!dladdr(inside, &di) || !di.dli_fbase) return -1;
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
-    if (mh->magic != MH_MAGIC_64) return -1;
-    const struct segment_command_64 *text = NULL, *linkedit = NULL;
-    const struct symtab_command *st = NULL; const struct dysymtab_command *dst = NULL;
-    const uint8_t *lc = (const uint8_t *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
-        const struct load_command *c = (const struct load_command *)lc;
-        if (c->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
-            if (!strcmp(sg->segname, SEG_TEXT)) text = sg;
-            else if (!strcmp(sg->segname, SEG_LINKEDIT)) linkedit = sg;
-        } else if (c->cmd == LC_SYMTAB) st = (const struct symtab_command *)c;
-        else if (c->cmd == LC_DYSYMTAB) dst = (const struct dysymtab_command *)c;
-    }
-    if (!text || !linkedit || !st || !dst || !dst->nindirectsyms) return -1;
-    const intptr_t slide = (intptr_t)mh - (intptr_t)text->vmaddr;
-    const uint8_t *lebase = (const uint8_t *)(slide + linkedit->vmaddr - linkedit->fileoff);
-    const struct nlist_64 *syms = (const struct nlist_64 *)(lebase + st->symoff);
-    const char *strs = (const char *)(lebase + st->stroff);
-    const uint32_t *ind = (const uint32_t *)(lebase + dst->indirectsymoff);
-    int changed = 0;
-    lc = (const uint8_t *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
-        const struct load_command *c = (const struct load_command *)lc;
-        if (c->cmd != LC_SEGMENT_64) continue;
-        const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
-        if (strncmp(sg->segname, "__DATA", 6)) continue;
-        const struct section_64 *sec = (const struct section_64 *)(sg + 1);
-        for (uint32_t k = 0; k < sg->nsects; k++, sec++) {
-            const uint32_t type = sec->flags & SECTION_TYPE;
-            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
-            void **slots = (void **)(slide + sec->addr);
-            for (uint64_t e = 0; e < sec->size / sizeof(void *); e++) {
-                if ((uint64_t)sec->reserved1 + e >= dst->nindirectsyms) break;   // a malformed table ends the section
-                const uint32_t si = ind[sec->reserved1 + e];
-                if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL || (si & INDIRECT_SYMBOL_ABS) || si >= st->nsyms) continue;
-                if (syms[si].n_un.n_strx >= st->strsize) continue;
-                if (strcmp(strs + syms[si].n_un.n_strx, symbol)) continue;
-                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(getpagesize() - 1);
-                // __DATA_CONST is read-only after binding: open the one page, write, close it again
-                if (vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
-                slots[e] = repl;
-                if (!strcmp(sg->segname, "__DATA_CONST")) vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ);
-                changed++;
-            }
-        }
-    }
-    return changed;
-}
+#include "nvmtl_rebind_import.h"
 
 INSTANCE_FNS(DECL) DEVICE_FNS(DECL)
 
@@ -1630,28 +1576,13 @@ static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
 static void nvmtl_vk_initialize_once(void) { (void)nvmtl_vk_initialize(); }
 /* 1 once the backend is down in this process: a failed submit or fence wait disabled it, or it never started. */
 int nvmtl_vk_lost(void) { return atomic_load(&g_state) == -1; }
-/* The device was up and then lost, as opposed to never starting. After a loss the Vulkan queue is dead for the rest of the
-   process, but the caller still gets command buffers: they record nothing and complete with a "device removed" error,
-   as Metal reports a removed GPU, instead of nil (WindowServer asserts on nil and the session goes). */
-static char g_dead_cb_token;
-static void nvmtl_noop_cmd(void) {}
-/* Recording calls made on a dead command buffer, and on one that was being recorded when the loss was noticed, do
-   nothing: a void function taking any arguments is the same machine code as this stub on x86-64. */
-static void nvmtl_vk_stub_recording(void)
+/* Report device removal as soon as a running backend is disabled, even before loss logging finishes on its thread. */
+int nvmtl_vk_device_removed(void)
 {
-#define STUB_CMD(f) if (!strncmp(#f, "vkCmd", 5)) p##f = (PFN_##f)nvmtl_noop_cmd;
-    DEVICE_FNS(STUB_CMD)
-#undef STUB_CMD
-    if (pvkCmdSetLineWidth) pvkCmdSetLineWidth = (PFN_vkCmdSetLineWidth)nvmtl_noop_cmd;
-    if (pvkCmdBindVertexBuffers2) pvkCmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)nvmtl_noop_cmd;
-    if (pvkCmdSetSampleLocationsEXT) pvkCmdSetSampleLocationsEXT = (PFN_vkCmdSetSampleLocationsEXT)nvmtl_noop_cmd;
-    if (pvkCmdSetPolygonModeEXT) pvkCmdSetPolygonModeEXT = (PFN_vkCmdSetPolygonModeEXT)nvmtl_noop_cmd;
-    if (pvkCmdSetProvokingVertexModeEXT) pvkCmdSetProvokingVertexModeEXT = (PFN_vkCmdSetProvokingVertexModeEXT)nvmtl_noop_cmd;
-    if (pvkCmdSetDepthClipEnableEXT) pvkCmdSetDepthClipEnableEXT = (PFN_vkCmdSetDepthClipEnableEXT)nvmtl_noop_cmd;
-    if (pvkCmdBuildAccelerationStructuresKHR) pvkCmdBuildAccelerationStructuresKHR = (PFN_vkCmdBuildAccelerationStructuresKHR)nvmtl_noop_cmd;
-    if (pvkCmdCopyAccelerationStructureKHR) pvkCmdCopyAccelerationStructureKHR = (PFN_vkCmdCopyAccelerationStructureKHR)nvmtl_noop_cmd;
+    return nvmtl_vk_lost() && atomic_load(&g_up_ns) != 0;
 }
-/* Called once, by whichever thread first sees the device go: names the cause in the log and turns recording into no-ops. */
+
+/* Keep Vulkan dispatch immutable: existing recordings can still own real Vulkan resources. */
 static void nvmtl_vk_note_loss(const char *where, int vkresult, long waited_ms)
 {
     if (atomic_exchange(&g_lost_after_up, 1)) return;
@@ -1659,8 +1590,7 @@ static void nvmtl_vk_note_loss(const char *where, int vkresult, long waited_ms)
     char cause[512];
     nvmtl_loss_cause(cause, sizeof cause, where, vkresult, waited_ms, g_last_submit_who, up ? (long)((now - up) / 1000000000ull) : -1, getprogname());
     nvlog("vk: %s", cause);
-    nvlog("vk: every command buffer made in %s from now on records nothing and completes with a device-removed error; objects made before the loss stay inert", getprogname());
-    nvmtl_vk_stub_recording();
+    nvlog("vk: backend lost; subsequent Metal command buffers complete with device-removed errors");
 }
 int nvmtl_vk_init(void) {
     pthread_once(&g_vk_once, nvmtl_vk_initialize_once);
@@ -7526,14 +7456,7 @@ static int nvmtl_cmd_refused(nvmtl_refusal why, int vkresult)
 int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
 {
     (void)q;
-    if (nvmtl_vk_init()) {
-        if (!atomic_load(&g_lost_after_up)) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
-        memset(out, 0, sizeof *out); out->dead = 1; out->cb = &g_dead_cb_token;   // a token, never dereferenced
-        static _Atomic unsigned long dead_made;
-        const unsigned long n = atomic_fetch_add(&dead_made, 1) + 1;
-        if (n < 4 || n % 1000 == 0) nvlog("vk: command buffer #%lu made after the device was lost in %s: it records nothing and completes with a device-removed error", n, getprogname());
-        return 0;
-    }
+    if (nvmtl_vk_init()) return nvmtl_cmd_refused(NVMTL_REFUSE_BACKEND_DOWN, 0);
     const uint64_t b0 = nvmtl_perf_now();
     memset(out, 0, sizeof *out);
     VkCommandPool pool = nvmtl_keep_pool_pop();
@@ -8628,7 +8551,6 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     g_last_submit_who = who;
     memset(f, 0, sizeof *f); f->c = c;
     uint64_t *const pt = f->pt;
-    if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
     if (g_state != 1 || !c || !c->cb) return -2;
     if (c->counter_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;

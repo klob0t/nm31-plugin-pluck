@@ -357,6 +357,12 @@ static int nvmtl_skip_empty_on(void) {
     return on;
 }
 
+static NSError *nvmtl_device_removed_error(void)
+{
+    return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorDeviceRemoved
+        userInfo:@{NSLocalizedDescriptionKey: @"The GPU stopped accepting work."}];
+}
+
 @implementation NVMTLCommandBuffer (EventSubmission)
 - (void)nvmtlReserveQueue {
     if (_reservation) return;
@@ -415,14 +421,16 @@ static int nvmtl_skip_empty_on(void) {
     // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
     if (restart) for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
-        _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
-            userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
+        _recordingUnavailable = YES;
+        _cbError = nvmtl_vk_device_removed() ? nvmtl_device_removed_error() :
+            [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
+                userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
     }
     // An encoder spanning the split is absent from the next part's count.
     if (restart && _nEnc != _nEnd) _c.host_copy_untracked = 1;
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
-    if (!event || _committed) return;
+    if (!event || _committed || _recordingUnavailable) return;
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         BOOL self_ = NO;
         for (NSArray *p in _g79Promised) if (p[0] == event && [p[1] unsignedLongLongValue] >= value) { self_ = YES; break; }
@@ -441,7 +449,7 @@ static int nvmtl_skip_empty_on(void) {
     part->waitEvent = event; part->value = value; [_parts addObject:part];
 }
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
-    if (!event || _committed) return;
+    if (!event || _committed || _recordingUnavailable) return;
     if (nvmtl_g79_on(NVMTL_G79_EV)) {
         if (!_g79Sig) _g79Sig = [NSMutableArray new];
         if (!_g79Promised) _g79Promised = [NSMutableArray new];
@@ -810,13 +818,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
             }
         }
         if (!published) {
-            // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).
-            if (result == -3) {
-                [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:11
-                    userInfo:@{NSLocalizedDescriptionKey:@"The GPU was lost; this command buffer was not executed"}]];
-                return YES;
-            }
-            [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            [self nvmtlFinishExecution:result == -2 && nvmtl_vk_device_removed() ? nvmtl_device_removed_error() :
+                [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
                 userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];
             return YES;
         }
@@ -850,7 +853,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
         _committed = YES; _commitMarking = YES;
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
-        [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
+        if (!_recordingUnavailable)
+            [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
