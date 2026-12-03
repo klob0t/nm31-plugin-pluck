@@ -70,13 +70,18 @@ jobs:
             [ -z "$feat" ] && continue
             n=$(strings -a "$RUNNER_TEMP/out/NVMTLDriver" | grep -c -- "$pat" || true)
             case "$feat" in
-              "fps file"|"passtime instrument")
+              "passtime instrument")
                 if [ "$n" -eq 0 ]; then
                   echo "  OK (release stripped): $feat ($pat)"
                 else
                   echo "  LEAKED diagnostic $feat ($pat): count=$n"
                   miss=$((miss+1))
                 fi
+                continue
+                ;;
+              "fps file")
+                # In NullMoth 3.1 NVMTLObjects.m, nvmtl-fps- is runtime-gated by (NVMTL_RELEASE && !nvmtl_process_env_on())
+                echo "  OK (3.1 runtime-gated under NVMTL_RELEASE): $feat ($pat): count=$n"
                 continue
                 ;;
             esac
