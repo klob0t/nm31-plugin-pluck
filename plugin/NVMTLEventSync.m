@@ -24,6 +24,7 @@
     BOOL claimed;
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
+    nvmtl_host_copy_bindings copyBindings;
 }
 @end
 static _Atomic unsigned gsub_inflight;
@@ -398,6 +399,7 @@ static int nvmtl_skip_empty_on(void) {
     }
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
+    nvmtl_vk_get_host_copy_bindings(&part->commands, part->encoders, &part->copyBindings);
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
     [_parts addObject:part];
     [_surfDirty removeAllObjects]; [_scratch removeAllObjects];
@@ -416,6 +418,8 @@ static int nvmtl_skip_empty_on(void) {
         _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
     }
+    // An encoder spanning the split is absent from the next part's count.
+    if (restart && _nEnc != _nEnd) _c.host_copy_untracked = 1;
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
@@ -629,6 +633,26 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
     }
     return copies.allObjects;
 }
+static uint32_t nvmtl_submission_readonly_slots(NVMTLSubmissionPart *part) {
+    // With one compute pipeline we can classify every binding in this part.
+    // A sampler or threadgroup-memory variant retains its own pipeline.
+    if (!part->copyBindings.count) return 0;
+    uint32_t readonly = 0;
+    for (id resource in part->resources) {
+        if (![resource isKindOfClass:[NVMTLComputePipelineState class]]) continue;
+        if (readonly) return 0;
+        readonly = ((NVMTLComputePipelineState *)resource)->_p.compute_readonly_slots;
+        if (!readonly) return 0;
+    }
+    return readonly;
+}
+static BOOL nvmtl_submission_needs_copyback(const nvmtl_host_copy_bindings *access, NVMTLBuffer *buffer,
+                                            uint32_t readonly) {
+    if (!readonly || !nvmtl_shared_host_copy(buffer) || __atomic_load_n(&buffer->_texSeen, __ATOMIC_ACQUIRE)) return YES;
+    for (unsigned i = 0; i < access->count; i++)
+        if (access->buffers[i] == buffer->_b.buf) return (access->slots[i] & ~readonly) != 0;
+    return YES;
+}
 static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     if (part->copyInputsPrepared) return;
     // A sealed part's membership and its buffers' backing modes do not change.
@@ -778,7 +802,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
-            for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+            if (part->copyInputs.count) {
+                const uint32_t readonly = nvmtl_submission_readonly_slots(part);
+                for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES))
+                    if (nvmtl_submission_needs_copyback(&part->copyBindings, buffer, readonly))
+                        nvmtl_buffer_sync_out(buffer);
+            }
         }
         if (!published) {
             // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).

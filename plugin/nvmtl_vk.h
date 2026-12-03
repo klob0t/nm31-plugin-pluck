@@ -46,6 +46,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t vin_dyn, vin_stride[32];
     uint64_t bmask[4]; uint32_t bmask_ok;
     uint64_t gmask[2][4]; uint32_t gmask_ok;
+    uint32_t compute_readonly_slots; /* direct compute slots marked NonWritable before address lowering */
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
     uint64_t shape_identity;
@@ -77,6 +78,12 @@ typedef struct {
     uint64_t start_tick, end_tick, host_before_ns, host_after_ns;
     unsigned valid;
 } nvmtl_gpu_interval;
+enum { NVMTL_HOST_COPY_TRACK_LIMIT = 8 };
+typedef struct {
+    const void *buffers[NVMTL_HOST_COPY_TRACK_LIMIT];
+    uint32_t slots[NVMTL_HOST_COPY_TRACK_LIMIT];
+    unsigned count;
+} nvmtl_host_copy_bindings;
 void nvmtl_vk_clock_refresh(void);
 int nvmtl_vk_interval_seconds(const nvmtl_gpu_interval *t, double *start, double *end);
 
@@ -127,9 +134,13 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint32_t begin_id; /* this command buffer's begin ordinal: what its per-dispatch witness words carry */
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
-                 uint8_t db_on; float db_lo, db_hi;
+                 uint8_t db_on, host_copy_untracked;
+                 uint16_t compute_encoders;
+                 float db_lo, db_hi;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
+void nvmtl_vk_get_host_copy_bindings(const nvk_cmdbuf *c, unsigned encoders, nvmtl_host_copy_bindings *out);
+void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t index);
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);

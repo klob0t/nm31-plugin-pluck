@@ -18,6 +18,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <os/lock.h>
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
@@ -2934,6 +2935,7 @@ int nvmtl_vk_image_create(uint32_t w, uint32_t h, nvk_image *out) { return nvmtl
 #define NVMTL_STEX_BASE (NVMTL_ADDRESS_BINDING + 1)
 #define NVMTL_STEX_BINDING_NUMBER 480
 #define NVMTL_NBIND (NVMTL_STEX_BASE + NVMTL_NSTEX)
+#define NVMTL_BINDING_WORDS ((NVMTL_NBIND + 63) / 64)
 #define NVMTL_DISPATCH_PC_BYTES 48
 _Static_assert(NVMTL_STEX_BINDING_NUMBER == 480 && NVMTL_NSTEX == 128, "nvmtl_spirv_stex_hi() scans for this band by value");
 
@@ -3090,7 +3092,9 @@ static int nvmtl_dirty_only_on(void)
 typedef struct { void *mem; uint64_t lo, hi; uint8_t w, src, skip; } hz_ent;   // nvmtl_hazard.h: one access; mem NULL = any memory
 typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
-                 uint64_t chg[2][4]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
+                 uint64_t chg[2][NVMTL_BINDING_WORDS]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
+                 uint64_t address_tex[2][NVMTL_NTEX]; uint8_t address_tex_valid[2];
+                 uint64_t address_tex_dirty[2][(NVMTL_NTEX + 63) / 64];   /* entries of a valid address_tex whose slot changed since */
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
@@ -3102,7 +3106,8 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t hzdirty[2][(NVMTL_NBIND + 63) / 64];
                  uint64_t hzbound[2][(NVMTL_NBIND + 63) / 64];   /* slots holding a tracked resource */
                  uint32_t hzseen[2][NVMTL_NBIND];   /* region<<1|write the slot was last collected in */
-                 uint32_t hzany; } nvmtl_bindtable;   /* some dirty bit is set */
+                 uint32_t hzany;   /* some dirty bit is set */
+                 nvmtl_host_copy_bindings host_copies; } nvmtl_bindtable;
 // The model asks for the reads a barrier's destination must cover and for an image's access layout; this layer keeps
 // the whole read mask and the optimized layouts.
 static inline VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_MEMORY_READ_BIT; }
@@ -3815,6 +3820,28 @@ static void nvmtl_vk_bindless_drop_now(uint32_t slot)
 
 int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset);
 
+// Each texture change dirties its own cached address entry. Buffer-only changes
+// leave these entries intact; each GPU snapshot still receives its own copy.
+// Keep a full-rebuild fallback and an optional comparison for diagnostics.
+static int g_addr_tex_inc, g_addr_tex_verify;
+static pthread_once_t g_addr_tex_once = PTHREAD_ONCE_INIT;
+static void nvmtl_addr_tex_options(void)
+{
+    const char *inc = getenv("NVMTL_ADDR_TEX_INC"), *verify = getenv("NVMTL_ADDR_TEX_VERIFY");
+    g_addr_tex_inc = !(inc && inc[0] == '0');
+    g_addr_tex_verify = verify && verify[0] == '1';
+}
+static int nvmtl_addr_tex_inc_on(void)
+{
+    pthread_once(&g_addr_tex_once, nvmtl_addr_tex_options);
+    return g_addr_tex_inc;
+}
+static int nvmtl_addr_tex_verify_on(void)
+{
+    pthread_once(&g_addr_tex_once, nvmtl_addr_tex_options);
+    return g_addr_tex_verify;
+}
+
 static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_t kind, void *h, size_t off)
 {
     if (set > 1 || binding >= NVMTL_NBIND) return -1;
@@ -3837,6 +3864,11 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
         t->dirty[set] = 1;
         t->chg[set][binding >> 6] |= 1ull << (binding & 63);
         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
+        if (binding >= NVMTL_NBUF && binding < NVMTL_NBUF + NVMTL_NTEX) {
+            const uint32_t k = binding - NVMTL_NBUF;
+            if (nvmtl_addr_tex_inc_on()) t->address_tex_dirty[set][k >> 6] |= 1ull << (k & 63);
+            else t->address_tex_valid[set] = 0;
+        }
     }
     if (sl->kind != kind || sl->h != h) nvmtl_hz_slot_bound(c, t, set, binding, kind, h);   // hazard keys change only with the handle
     sl->kind = kind; sl->h = h; sl->off = off;
@@ -4204,18 +4236,54 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     }
     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
     nvmtl_bindtable *t = c->table;
+    // Every unbound buffer uses the same address. Query it once, rather than
+    // calling through NVK for each of the usual 31 empty slots on every draw.
+    const uint64_t dummy = nvmtl_vk_buffer_address(&g_dummyBuf);
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : nvmtl_vk_buffer_address(&g_dummyBuf);
+        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy;
     }
     uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
-        const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
-    }
+    // Buffer offsets change much more often than texture bindings. Cache the
+    // texture-index portion in this recording's bind table, then copy it into
+    // each immutable GPU snapshot. Texture/view/texel transitions invalidate it
+    // in nvmtl_bind_slot; nvmtl_vk_bind_texture_view fills size before a snapshot.
+    // A changed slot marks its entry (nvmtl_addr_tex_inc_on); only the marked entries are recomputed here, after
+    // nvmtl_vk_bind_texture_view has written their size.
+    if (t) {
+        if (!t->address_tex_valid[which]) {
+            for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
+                const nvmtl_slot *s = &t->s[which][NVMTL_NBUF + i];
+                t->address_tex[which][i] = s->kind == NVMTL_SLOT_TEX && s->h ? (uint64_t)s->size : 0;
+            }
+            t->address_tex_valid[which] = 1;
+            memset(t->address_tex_dirty[which], 0, sizeof t->address_tex_dirty[which]);
+        } else {
+            for (unsigned w = 0; w < (NVMTL_NTEX + 63) / 64; w++) {
+                for (uint64_t bits = t->address_tex_dirty[which][w]; bits; bits &= bits - 1) {
+                    const unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+                    if (i >= NVMTL_NTEX) break;
+                    const nvmtl_slot *s = &t->s[which][NVMTL_NBUF + i];
+                    t->address_tex[which][i] = s->kind == NVMTL_SLOT_TEX && s->h ? (uint64_t)s->size : 0;
+                }
+                t->address_tex_dirty[which][w] = 0;
+            }
+            if (nvmtl_addr_tex_verify_on()) {
+                static _Atomic unsigned said;
+                for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
+                    const nvmtl_slot *s = &t->s[which][NVMTL_NBUF + i];
+                    const uint64_t want = s->kind == NVMTL_SLOT_TEX && s->h ? (uint64_t)s->size : 0;
+                    if (t->address_tex[which][i] != want && atomic_fetch_add(&said, 1) < 16)
+                        nvlog("vk: address-table texture entry %u of set %u FAILED its check: cached %llu, slot says %llu", i, which,
+                              (unsigned long long)t->address_tex[which][i], (unsigned long long)want);
+                }
+            }
+        }
+        memcpy(addresses + 2 * NVMTL_NBUF, t->address_tex[which], sizeof t->address_tex[which]);
+    } else memset(addresses + 2 * NVMTL_NBUF, 0, NVMTL_NTEX * sizeof(uint64_t));
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -4285,6 +4353,17 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
 { return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL); }
 #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
+static int g_snap_walk;
+static pthread_once_t g_snap_walk_once = PTHREAD_ONCE_INIT;
+static void nvmtl_snap_walk_options(void)
+{
+    const char *e = getenv("NVMTL_SNAP_WALK"); g_snap_walk = !(e && e[0] == '0');
+}
+static int nvmtl_snap_walk_on(void)
+{
+    pthread_once(&g_snap_walk_once, nvmtl_snap_walk_options);
+    return g_snap_walk;
+}
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
                                              VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)
 {
@@ -4377,7 +4456,14 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     uint32_t nw = 0;
-    for (uint32_t i = 0; i < NVMTL_STEX_BASE; i++) {
+    // Sparse masks visit only named bindings, preserving ascending write order.
+    // A null mask or NVMTL_SNAP_WALK=0 retains the full walk.
+    uint64_t walk[(NVMTL_STEX_BASE + 63) / 64];
+    const int sparse = mask && nvmtl_snap_walk_on();
+    for (uint32_t k = 0; k < (NVMTL_STEX_BASE + 63) / 64; k++) walk[k] = sparse ? mask[k] : ~0ull;
+    if (NVMTL_STEX_BASE & 63) walk[NVMTL_STEX_BASE >> 6] &= (1ull << (NVMTL_STEX_BASE & 63)) - 1;
+    for (uint32_t wi = 0; wi < (NVMTL_STEX_BASE + 63) / 64; wi++) for (uint64_t bits = walk[wi]; bits; ) {
+        const uint32_t i = wi * 64 + (uint32_t)__builtin_ctzll(bits); bits &= bits - 1;
         if (!NVMTL_E78_HAS(mask, i)) continue;
         VkDescriptorType ty = binding_type(i);
         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
@@ -4502,8 +4588,10 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     // what changed is the table. On the same table page that is a new dynamic offset, not a new set.
     const int was = sametb && t->last[which] && t->dirty[which] && t->last_idx[which] < c->nsets
                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
+    uint64_t nonbuffer_changes = t->chg[which][0] >> NVMTL_NBUF;
+    for (unsigned k = 1; k < NVMTL_BINDING_WORDS; k++) nonbuffer_changes |= t->chg[which][k];
     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(pm[0] & 0xffffffffull)
-        && !(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]) {
+        && !nonbuffer_changes) {
         int covered = 1;
         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
         const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
@@ -4522,15 +4610,15 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     uint64_t m[4];
     for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
     if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
-    VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[4] = { 0, 0, 0, 0 };
+    VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[NVMTL_BINDING_WORDS] = { 0 };
     if (live && nvmtl_dirty_only_on()) {
         from = t->last[which];
         for (int k = 0; k < 4; k++) cm[k] = t->lastw[which][k];
-        for (uint32_t j = 0; j < NVMTL_NSTEX && NVMTL_STEX_BASE + j < 256; j++) {
+        for (uint32_t j = 0; j < NVMTL_NSTEX; j++) {
             const uint32_t i = NVMTL_STEX_BASE + j;
             if (j < t->last_hi[which]) cm[i >> 6] |= 1ull << (i & 63); else cm[i >> 6] &= ~(1ull << (i & 63));
         }
-        for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
+        for (unsigned k = 0; k < NVMTL_BINDING_WORDS; k++) cm[k] &= ~t->chg[which][k];
     }
     VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
     if (!s) return s;
@@ -4544,6 +4632,32 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     memcpy(t->lastw[which], m, sizeof m);
     nvmtl_enc78_count(E78C_SETNEW, 1);
     return s;
+}
+
+void nvmtl_vk_get_host_copy_bindings(const nvk_cmdbuf *c, unsigned encoders, nvmtl_host_copy_bindings *out)
+{
+    if (!encoders || encoders != c->compute_encoders || c->host_copy_untracked || c->direct_sass) return;
+    const nvmtl_bindtable *table = c->table;
+    if (table && table->host_copies.count) *out = table->host_copies;
+}
+
+__attribute__((cold, noinline))
+void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t index)
+{
+    nvmtl_bindtable *table = c->table;
+    if (c->host_copy_untracked || !table) return;
+    nvmtl_host_copy_bindings *access = &table->host_copies;
+    unsigned i = 0;
+    while (i < access->count && access->buffers[i] != handle) i++;
+    if (i == access->count) {
+        if (i == NVMTL_HOST_COPY_TRACK_LIMIT) {
+            c->host_copy_untracked = 1;
+            return;
+        }
+        access->buffers[access->count++] = handle;
+    }
+    // A later rebind cannot remove an earlier possible write.
+    access->slots[i] |= 1u << index;
 }
 
 int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset)
@@ -6124,6 +6238,66 @@ static int nvmtl_heap_binding_refused(const void *p, size_t n, const char *what)
           "(NVMTL_NO_HEAP_STORAGE / NVMTL_NO_ARGBUF_SAMPLERS) - it would read a garbage descriptor", what, hi, g_heap_nbind);
     return 1;
 }
+// Inspect the module before address lowering gives its ordinary descriptors
+// physical pointers. A module that already addresses memory indirectly or
+// writes storage images cannot use descriptor bindings to account for writes.
+__attribute__((noinline))
+static uint32_t nvmtl_spirv_compute_readonly(const void *code, size_t size)
+{
+    const uint32_t *w = code;
+    const size_t words = size / sizeof *w;
+    if (!w || size % sizeof *w || words < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return 0;
+
+    // The low bits hold a binding number plus one. Only explicit NonWritable
+    // decorations on storage buffer variables in set 0 prove read-only use.
+    enum { SLOT = 63, READONLY = 64, SET0 = 128 };
+    uint8_t *annotations = calloc(w[3], 1);
+    if (!annotations) return 0;
+    uint32_t readonly = 0, seen = 0, result = 0;
+    bool logical = false;
+    for (size_t i = 5; i < words; ) {
+        const uint32_t count = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!count || count > words - i) break;
+        if (op == 14) { // OpMemoryModel
+            if (count != 3 || w[i + 1] != 0) break;
+            logical = true;
+        } else if (op == 25) { // OpTypeImage, with Sampled=1 for sampled-only views
+            if (count < 9 || w[i + 7] != 1) break;
+        } else if (op == 71) { // OpDecorate
+            if (count < 3 || w[i + 1] >= w[3]) break;
+            uint8_t *a = &annotations[w[i + 1]];
+            if (w[i + 2] == 24 && count == 3) *a |= READONLY;
+            else if (w[i + 2] == 33 && count == 4 && w[i + 3] < NVMTL_NBUF)
+                *a = (*a & ~SLOT) | (uint8_t)(w[i + 3] + 1);
+            else if (w[i + 2] == 34) {
+                if (count != 4 || w[i + 3] != 0) break;
+                *a |= SET0;
+            }
+        } else if (op == 74 || op == 75 || op == 332) { // group or ID decorations
+            break;
+        } else if (op == 59) { // OpVariable
+            if (count < 4 || w[i + 2] >= w[3]) break;
+            const uint8_t a = annotations[w[i + 2]];
+            const unsigned slot = a & SLOT;
+            const bool storage = w[i + 3] == 12; // StorageBuffer
+            if (storage && !slot) break;
+            if (slot) {
+                if (!(a & SET0)) break;
+                const uint32_t bit = 1u << (slot - 1);
+                if (storage && (a & READONLY) && !(seen & bit)) readonly |= bit;
+                else readonly &= ~bit;
+                seen |= bit;
+            }
+        } else if (op == 54) { // OpFunction: all global declarations have been seen
+            if (logical) result = readonly;
+            break;
+        }
+        i += count;
+    }
+    free(annotations);
+    return result;
+}
+
 // Every compute pipeline is created here: a kernel's own module (fresh translation or shader-cache hit), a sampler or
 // threadgroup-memory variant re-translated at dispatch, a mesh stage's kernel, and the align guard's SAFE rebuild, which
 // starts again from the module kept below. The threadgroup-size variants are built later from the shader module made
@@ -6163,6 +6337,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
+    out->compute_readonly_slots = nvmtl_spirv_compute_readonly(ag_src, ag_srcn);
     if (!(flags & 1) && ag[0]) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
         memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
@@ -6215,7 +6390,15 @@ int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kerne
     }
     return 0;
 }
-static pthread_mutex_t g_var_lock = PTHREAD_MUTEX_INITIALIZER;
+// Variant creation and retirement for one pipeline share a lock. Spread
+// different pipelines across locks so their first dispatches can compile
+// concurrently, even when another recording is building a long variant.
+static os_unfair_lock *nvmtl_variant_lock(const nvk_pipeline *pipeline)
+{
+    static os_unfair_lock locks[8];
+    const uintptr_t address = (uintptr_t)pipeline;
+    return &locks[((address >> 5) ^ (address >> 13)) & 7];
+}
 static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
@@ -6248,7 +6431,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     if (nvmtl_vk_tg_reject(l, NULL, "(variant)", p->lin)) return VK_NULL_HANDLE;
     if (!p->mod) return (VkPipeline)p->pipe;
     VkPipeline found = VK_NULL_HANDLE;
-    pthread_mutex_lock(&g_var_lock);
+    os_unfair_lock *variant_lock = nvmtl_variant_lock(p);
+    os_unfair_lock_lock(variant_lock);
     for (uint32_t i = 0; i < p->nvar; i++) if (!memcmp(p->var[i].l, l, sizeof p->var[i].l)) { found = (VkPipeline)p->var[i].pipe; break; }
     if (!found) {
         const uint32_t *wl = g_lim.maxComputeWorkGroupSize;
@@ -6271,10 +6455,14 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
                     if (cap > NVMTL_NVAR) nvlog("vk: cvar1 one kernel now has %u threadgroup-size variants (table grown to %u)", p->nvar, cap); }
             }
             if (p->nvar < p->capvar) { memcpy(p->var[p->nvar].l, l, sizeof p->var[p->nvar].l); p->var[p->nvar].pipe = found; p->nvar++; }
-            else { static int said; if (!said++) nvlog("vk: one kernel was dispatched with more than %u threadgroup sizes — variants now leak", p->capvar); }
+            else {
+                static _Atomic unsigned said;
+                if (!atomic_fetch_add_explicit(&said, 1, memory_order_relaxed))
+                    nvlog("vk: one kernel was dispatched with more than %u threadgroup sizes — variants now leak", p->capvar);
+            }
         }
     }
-    pthread_mutex_unlock(&g_var_lock);
+    os_unfair_lock_unlock(variant_lock);
     return found;
 }
 
@@ -6331,6 +6519,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
         params[i] = s->address + (uint64_t)s->off;
     }
 
+    c->host_copy_untracked = 1;
     int rc = hook(c->cb, sass, sass_len, regs, smem, barriers, params, nparams, tg, grid);
     if (rc) { nvlog("sass dispatch: NVK refused it, rc=%d", rc); return -8; }
     if (nvmtl_trace_on())
@@ -7170,6 +7359,7 @@ static void nvmtl_igw_report(const nvk_cmdbuf *c, FILE *f)
 }
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
 {
+    c->host_copy_untracked = 1;
     uint32_t tg[3], g[3] = { 0, 0, 0 };
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
@@ -7194,6 +7384,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
+    c->host_copy_untracked = 1;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
                              nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
@@ -9629,6 +9820,7 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
+    c->host_copy_untracked = 1;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     if (c->nobind) return;
     nvmtl_fx_note_dispatch(c, p);
@@ -11334,19 +11526,36 @@ static pool_block *pool_take_vram(int vram, uint32_t bits, size_t reserved, size
     pthread_mutex_lock(&g_pool_lock);
     pool_block *blk = *pool_head(vram); int got = 0;
     for (; blk; blk = blk->next) if ((bits & (1u << blk->heap.memtype)) && pool_block_take(blk, reserved, off)) { got = 1; break; }
+    if (got) {
+        blk->nlive++; g_pool_live++; g_pool_bytes += reserved;
+        pthread_mutex_unlock(&g_pool_lock);
+        return blk;
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+
+    // Create and zero the block before listing it in the pool, so no concurrent encoder can see an uninitialized block
+    // and zeroing submits outside the pool lock.
+    pool_block *fresh = calloc(1, sizeof *fresh);
+    if (!fresh || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); return NULL; }
+    if (!(bits & (1u << fresh->heap.memtype)) || !pool_block_take(fresh, reserved, off)
+        || nvmtl_vk_heap_zero(&fresh->heap, what)) {
+        nvmtl_vk_heap_destroy(&fresh->heap); free(fresh->fr); free(fresh); return NULL;
+    }
+    fresh->vram = vram;
+
+    // Another encoder may have supplied a usable block while this one was being cleared. Prefer it and return the
+    // unused new heap, so concurrent first allocations do not leave a block per encoding thread in the pool.
+    pthread_mutex_lock(&g_pool_lock);
+    for (blk = *pool_head(vram); blk; blk = blk->next)
+        if ((bits & (1u << blk->heap.memtype)) && pool_block_take(blk, reserved, off)) { got = 1; break; }
     if (!got) {
-        pool_block *fresh = calloc(1, sizeof *fresh);
-        if (!fresh || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
-        if (!(bits & (1u << fresh->heap.memtype)) || !pool_block_take(fresh, reserved, off)) {
-            nvmtl_vk_heap_destroy(&fresh->heap); free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
-        fresh->vram = vram; fresh->next = *pool_head(vram); *pool_head(vram) = fresh; g_pool_blocks++; blk = fresh;
+        fresh->next = *pool_head(vram); *pool_head(vram) = fresh; g_pool_blocks++; blk = fresh;
         nvlog("%s pool: %zu MiB block, memory type %u, %llu pool blocks in all", what, fresh->heap.size >> 20, fresh->heap.memtype, (unsigned long long)g_pool_blocks);
+        fresh = NULL;
     }
     blk->nlive++; g_pool_live++; g_pool_bytes += reserved;
     pthread_mutex_unlock(&g_pool_lock);
-    // A fresh VRAM block is cleared outside the pool lock (the clear submits and waits, and a submit's retire can take
-    // that lock). The block is already listed, but every use of a range in it is a later submit on the in-order queue.
-    if (!got) nvmtl_vk_heap_zero(&blk->heap, what);
+    if (fresh) { nvmtl_vk_heap_destroy(&fresh->heap); free(fresh->fr); free(fresh); }
     return blk;
 }
 static int private_pool_buffer_create(size_t size, nvk_buffer *out)
@@ -11369,15 +11578,22 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
     g_buf_made++;
     return 0;
 }
-/* NVMTL_IMAGE_POOL=1: ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
-   same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
-   usual way. */
-static int image_pool_bind(nvk_image *out)
+/* WindowServer repeatedly creates small intermediate images while scrolling/moving windows. Pool their memory to
+   avoid an RM allocation/free per image. Other processes keep their existing opt-in; NVMTL_IMAGE_POOL=0 restores
+   individual allocations in WindowServer too. External, linear, placed, large and dedicated images keep their paths. */
+static int image_pool_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_POOL"); on = e && e[0] == '1';
-        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=1)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20); }
-    if (!on) return -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_IMAGE_POOL"), *me = getprogname();
+        on = e ? e[0] == '1' : nvmtl_vk_vendor() == 0x10de && me && !strcmp(me, "WindowServer");
+        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=0 disables)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20);
+    }
+    return on;
+}
+static int image_pool_bind(nvk_image *out)
+{
+    if (!image_pool_on()) return -1;
     VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
     VkMemoryRequirements2 requirements = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated };
     VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, (VkImage)out->img };
@@ -11982,10 +12198,11 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     nvk_pipeline *uniform = p->gl_uniform_alt; p->gl_uniform_alt = NULL;
     if (uniform) { nvmtl_vk_pipeline_destroy(uniform); free(uniform); }
     VkPipeline seen[64]; uint32_t nseen = 0;
-    pthread_mutex_lock(&g_var_lock);
+    os_unfair_lock *variant_lock = nvmtl_variant_lock(p);
+    os_unfair_lock_lock(variant_lock);
     for (uint32_t i = 0; i < p->nvar; i++) nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->var[i].pipe);
     free(p->var); p->var = NULL; p->nvar = p->capvar = 0;
-    pthread_mutex_unlock(&g_var_lock);
+    os_unfair_lock_unlock(variant_lock);
     nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->pipe);
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *safe = (nvk_pipeline *)p->ag_safe; p->ag_safe = NULL;

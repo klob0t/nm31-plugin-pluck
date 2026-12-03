@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise production OpenGL descriptor reuse, encoder defaults and resource-cache lifetime without a GPU."""
 import pathlib
+import os
 import re
 import subprocess
 import tempfile
@@ -17,9 +18,9 @@ def section(text, start, end):
 
 cache = section(vk, 'static VkDescriptorSet nvmtl_snapshot_set_c(', '\nint nvmtl_vk_bind_buffer(')
 macros = section(vk, '#define NVMTL_NBUF ', '#define NVMTL_DISPATCH_PC_BYTES')
-# The slot type and the handle check come from the plugin: the GL uniform path reads its slot through
-# nvmtl_slot_checked, so a hand copy here would test a slot read the plugin no longer does.
-slots = '#define nvlog(...) ((void)0)\n' + section(vk, 'enum { NVMTL_SLOT_NONE', '#define NVMTL_EMB_KEYMAX')
+slots = section(vk, 'enum { NVMTL_SLOT_NONE', '#define NVMTL_EMB_KEYMAX')
+table_type = re.search(r'typedef struct \{ nvmtl_slot s\[.*?\} nvmtl_bindtable;', vk, re.S).group(0)
+table_limit = re.search(r'#define NVMTL_EMB_KEYMAX \d+', vk).group(0)
 fixture = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -32,17 +33,13 @@ fixture = r'''
 ''' + macros + r'''
 #define NVMTL_E78_HAS(m,i) (!(m) || (((m)[(i)>>6] >> ((i)&63)) & 1))
 #define NVMTL_TABLES_PER_PAGE 256
+#define nvlog(...) ((void)0)
 enum { NVMTL_E78_H3, E78C_SETREUSE, E78C_SETNEW };
-''' + slots + r'''
-static nvk_buffer g_dummyBuf={.buf=(void *)1,.size=256};
-typedef struct {
-    nvmtl_slot s[2][NVMTL_NBIND];
-    uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2];
-    uint64_t lastw[2][4], chg[2][4], lasttb[2][4]; uint32_t lastdyn[2]; void *lasttab[2];
-    uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
-} nvmtl_bindtable;
+''' + re.search(r'typedef struct \{ void \*mem;.*?\} hz_ent;', vk).group(0) + '\n' + slots + '\n' + table_limit + '\n' + table_type + r'''
 typedef struct { nvk_buffer buffer; } nvmtl_address_page;
+static nvk_buffer g_dummyBuf;
 static int enabled=1, dynamic=1, snapshots, allocations, copies;
+static uint64_t copied_bindings[NVMTL_BINDING_WORDS];
 static int nvmtl_enc78_on(int flag) { return enabled; }
 static int nvmtl_table_ubo(void) { return dynamic; }
 static int nvmtl_dirty_only_on(void) { return 1; }
@@ -57,7 +54,10 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t hi,
         const uint64_t *mask, const uint64_t *tb, VkDescriptorSet from, const uint64_t *cm,
         const VkDescriptorBufferInfo *uniform) {
+    if (uniform) assert(uniform->buffer && uniform->range && uniform->offset==0);
     allocations++; copies += from != VK_NULL_HANDLE;
+    memset(copied_bindings,0,sizeof copied_bindings);
+    if(cm) memcpy(copied_bindings,cm,sizeof copied_bindings);
     c->dyn_out[which]=0; c->tab_out[which]=NULL;
     if (NVMTL_E78_HAS(mask,NVMTL_ADDRESS_BINDING)) {
         VkDescriptorBufferInfo ai; assert(!nvmtl_address_snapshot(c,which,&ai));
@@ -84,6 +84,18 @@ int main(void) {
     assert(!used[0] && used[NVMTL_ADDRESS_BINDING>>6]==(1ull<<(NVMTL_ADDRESS_BINDING&63)));
     spv[16]=0; assert(nvmtl_spirv_bmask(spv,sizeof spv,used) && (used[0]&1));
     spv[5]=0; assert(!nvmtl_spirv_bmask(spv,sizeof spv,used));
+    // Fetch and heap descriptors are bound separately. Neither may invalidate the
+    // stage mask, even when Binding precedes DescriptorSet in the module.
+    uint32_t fetch[]={0x07230203,0x00010500,0,10,0,
+        (4u<<16)|71,7,33,192, (4u<<16)|71,8,33,640,
+        (4u<<16)|71,9,33,0, (4u<<16)|71,7,34,3,
+        (4u<<16)|71,8,34,1, (4u<<16)|71,9,34,2};
+    assert(!nvmtl_spirv_bmask(fetch,sizeof fetch,used));
+    assert(nvmtl_spirv_bmask_x(fetch,sizeof fetch,used,1));
+    assert(!used[0] && used[NVMTL_ADDRESS_BINDING>>6]==(1ull<<(NVMTL_ADDRESS_BINDING&63)));
+    fetch[20]=1; assert(!nvmtl_spirv_bmask_x(fetch,sizeof fetch,used,1)); // 192 in stage set is still invalid
+    fetch[20]=3;
+    fetch[5]=0; assert(!nvmtl_spirv_bmask_x(fetch,sizeof fetch,used,1));
     nvmtl_bindtable table={0}; nvmtl_address_page page={.buffer.buf=(void *)20}; nvk_setref sets[64]={0};
     nvk_cmdbuf c={.table=&table,.sets=sets,.address_pages=&page,.address_count=1};
     nvk_pipeline p={.bmask_ok=1};
@@ -123,7 +135,7 @@ int main(void) {
     enabled=0; nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==10);
     enabled=1; p.bmask[0]&=~1ull; p.gl_uniform_layout=1;
     p.gl_uniform_slot[0]=8; p.gl_uniform_range[0]=80;
-    table.s[0][7]=(nvmtl_slot){.kind=NVMTL_SLOT_BUF,.h=(void *)0x770000,.size=65536};
+    table.s[0][7]=(nvmtl_slot){.kind=NVMTL_SLOT_BUF,.h=(void *)0x10000,.size=65536};
     c.address_count=1;
     VkDescriptorSet uniform=nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==11);
     for(unsigned i=1;i<16;i++) {
@@ -133,18 +145,62 @@ int main(void) {
     }
     p.gl_uniform_range[0]=96;
     assert(nvmtl_snapshot_set_c(&c,0,&p)!=uniform && allocations==12);
-    table.s[0][7].h=(void *)0x780000;
+    table.s[0][7].h=(void *)0x10008;
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==13);
     p.gl_uniform_layout=0;
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==14);
-    // A handle that cannot be a live object is not handed on (the dummy is bound instead).
+    // A real fetch mask permits changing uniform bytes to reuse the descriptor
+    // set. The opt-out keeps the conservative full-mask path.
+    memset(&table,0,sizeof table); c.nsets=0; c.address_count=1;
+    nvk_pipeline fp={.gmask2_ok=1};
+    fp.gmask2[1][NVMTL_ADDRESS_BINDING>>6]=1ull<<(NVMTL_ADDRESS_BINDING&63);
+    VkDescriptorSet first=nvmtl_snapshot_set_c(&c,1,&fp);
+    int before=allocations;
+    for(unsigned i=0;i<100;i++) {
+        table.dirty[1]=1; table.chg[1][0]=1;
+        VkDescriptorSet next=nvmtl_snapshot_set_c(&c,1,&fp);
+        if(nvmtl_desc_mask_on()) assert(next==first);
+        // Keep fixture storage bounded when the opt-out allocates each draw.
+        if(!nvmtl_desc_mask_on()) { assert(next!=first); c.nsets=0; }
+    }
+    assert(allocations==before+(nvmtl_desc_mask_on()?0:100));
+    // Missing new masks must still use the old pipeline mask (all the preceding
+    // GL cases exercise this fallback). New compute masks also stay selective.
+    memset(&table,0,sizeof table); c.nsets=0; c.address_count=1;
+    fp=(nvk_pipeline){.bmask2_ok=1}; fp.bmask2[0]=1;
+    nvmtl_snapshot_set_c(&c,0,&fp);
+    if(nvmtl_desc_mask_on()) assert(table.lastw[0][0]==1 && !table.lastw[0][1]);
+    // High storage bindings share neither dirty bits nor copy-mask storage with
+    // the four-word shader mask. They must never take buffer-offset-only reuse.
+    memset(&table,0,sizeof table); c.nsets=0; c.address_count=1;
+    fp=(nvk_pipeline){.bmask_ok=1,.stex_hi={128,0}};
+    fp.bmask[NVMTL_ADDRESS_BINDING>>6]=1ull<<(NVMTL_ADDRESS_BINDING&63);
+    VkDescriptorSet high=nvmtl_snapshot_set_c(&c,0,&fp);
+    for(unsigned binding=255;binding<NVMTL_NBIND;binding++) {
+        table.dirty[0]=1; table.chg[0][binding>>6]=1ull<<(binding&63);
+        VkDescriptorSet next=nvmtl_snapshot_set_c(&c,0,&fp); assert(next!=high); high=next;
+        c.nsets=1; c.sets[0].set=(void *)high; table.last_idx[0]=0;
+    }
+    // Expanding the shader mask can copy all 128 already initialized storage
+    // descriptors, including bindings 256 through 320, without reading past cm.
+    fp.bmask[0]|=1;
+    nvmtl_snapshot_set_c(&c,0,&fp);
+    for(unsigned binding=NVMTL_STEX_BASE;binding<NVMTL_NBIND;binding++)
+        assert((copied_bindings[binding>>6]>>(binding&63))&1);
+    puts("PASS: high storage changes forbid stale-set reuse and all 128 storage copy bits remain in bounds");
+    puts("PASS: fetch/heap exclusion, malformed/unknown binding refusal, selective graphics/compute masks, old-mask fallback and opt-out");
     nvmtl_slot bad={.kind=NVMTL_SLOT_BUF,.h=(void *)0xa3,.size=65536};
-    assert(nvmtl_slot_checked(&bad,0,7)==NULL && nvmtl_slot_checked(&table.s[0][7],0,7)==&table.s[0][7]);
+    assert(nvmtl_slot_checked(&bad,0,7)==NULL);
+    nvmtl_slot good={.kind=NVMTL_SLOT_BUF,.h=(void *)0x10000,.size=65536};
+    assert(nvmtl_slot_checked(&good,0,7)==&good);
     puts("PASS: unchanged/offset-only reuse, table-page rollover, texel/image masks, direct buffers, recycled sets, growing masks, opt-out");
 }
 '''
 
 iface = re.search(r'@interface NVMTLResSet : NSMutableSet .*?@end', header, re.S).group(0)
+size = re.search(r'^#define NVMTL_RESSET_DM\s+\d+.*$', header, re.M)
+if size:
+    iface = size.group(0) + '\n' + iface
 impl = section(objects, '@implementation NVMTLResSet', '\n@end') + '\n@end\n'
 # the identity-hashed set the class allocates sits just above it in NVMTLObjects.m
 impl = objects[objects.index('static NSMutableSet *nvmtl_identity_set('):objects.index('@implementation NVMTLResSet')] + impl
@@ -250,14 +306,20 @@ int main(void) {
 
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d)
-    includes = ['-I' + str(ROOT / 'plugin'), '-I' + str(pathlib.Path.home() / 'Vulkan-Headers/include')]
+    includes = ['-I' + str(ROOT / 'plugin'), '-I' + os.environ.get('NVMTL_VULKAN_INC', '/Users/klob0t/graphics-investigation/nm31-plugin-pluck/Vulkan-Headers/include')]
     for name, code, objc in [('descriptors', fixture + mask + cache + checks, False), ('resources', resources, True),
                              ('defaults', state, False), ('bias', bias_check, False)]:
         src = path / (name + ('.m' if objc else '.c'))
         src.write_text(code)
         executable = path / name
         cmd = ['xcrun', 'clang', '-O2', '-Werror', *includes, str(src), '-o', str(executable)]
+        if name == 'descriptors':
+            cmd += ['-fsanitize=address,undefined']
         if objc:
             cmd += ['-fobjc-arc', '-framework', 'Foundation']
         subprocess.run(cmd, check=True)
-        subprocess.run([str(executable)], check=True)
+        if name == 'descriptors':
+            for enabled_mask in ('1', '0'):
+                subprocess.run([str(executable)], check=True, env={**os.environ, 'NVMTL_DESC_MASK': enabled_mask})
+        else:
+            subprocess.run([str(executable)], check=True)

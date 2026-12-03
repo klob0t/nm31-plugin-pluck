@@ -5,6 +5,7 @@ Compiles the production NVMTLResSet from plugin/NVMTLObjects.m and races encoder
 thread sealing submission parts. The old seal (copy, then removeAllObjects) must lose resources under that race - the
 negative control - and the new nvmtlTakeAll must lose none and leave the residency counts balanced. Also checks that the
 command buffer makes its resource set in -init and that sealing no longer clears it separately."""
+import os
 import pathlib
 import re
 import subprocess
@@ -29,10 +30,14 @@ impl = impl[:impl.index('@end') + 4]
 # the identity-hashed set the class allocates sits just above it in NVMTLObjects.m
 impl = objects[objects.index('static NSMutableSet *nvmtl_identity_set('):objects.index('@implementation NVMTLResSet')] + impl
 iface = re.search(r'@interface NVMTLResSet : NSMutableSet .*?@end', header, re.S).group(0)
+size = re.search(r'^#define NVMTL_RESSET_DM\s+\d+.*$', header, re.M)
+if size:
+    iface = size.group(0) + '\n' + iface
 
 HARNESS = r'''
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
+#include <assert.h>
 #include <stdatomic.h>
 static _Atomic unsigned long gRes2Tick;
 static _Atomic long gRefs;
@@ -91,6 +96,9 @@ with tempfile.TemporaryDirectory() as d:
     if r.returncode:
         print(r.stderr[-2000:])
         sys.exit('could not compile the production NVMTLResSet - check is UNKNOWN, not clean')
+    for enabled in ('1','0'):
+        subprocess.run([str(exe),'cache'],check=True,timeout=30,
+                       env={**os.environ,'NVMTL_RESSET_CACHE':enabled})
     runs = {}
     for mode in ('old', 'new'):
         out = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=300).stdout.split()
