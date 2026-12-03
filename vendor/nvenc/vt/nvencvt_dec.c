@@ -493,7 +493,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
         CFRelease(attrs); attrs = m;
     }
     st = VTDecoderSessionSetPixelBufferAttributes(session, attrs);
-    CFRelease(attrs); CFRelease(ios); CFRelease(npf); CFRelease(nw); CFRelease(nh);
+    CFRelease(ios); CFRelease(npf); CFRelease(nw); CFRelease(nh);
     // Our own pool, made with the client's destination attributes verbatim (PR #1). A client that asks for an
     // OpenGL-compatible buffer (ffmpeg, mpv: kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey) cannot have one on
     // this system: CVPixelBufferIsCompatibleWithAttributes answers 0 for every buffer, even one made with those very
@@ -510,7 +510,11 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
         if ((x = CFDictionaryGetValue(dst, kCVPixelBufferHeightKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dh);
         const bool fits = want == pf && dw == s->w && dh == s->h;
         if (fits) {
-            CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dst);   // the size made explicit (a pool needs one)
+            // Keep the negotiated IOSurface/Metal backing as well as the
+            // client's attributes. Chromium may specify only PixelFormatType;
+            // copying that dictionary alone produces a heap-backed buffer
+            // which its GPU frame converter cannot import.
+            CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, attrs);
             CFNumberRef w2 = CFNumberCreate(NULL, kCFNumberIntType, &s->w), h2 = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
             CFDictionarySetValue(m, kCVPixelBufferWidthKey, w2); CFDictionarySetValue(m, kCVPixelBufferHeightKey, h2);
             CFRelease(w2); CFRelease(h2);
@@ -522,6 +526,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
         DLOG("  our own pool: %s", s->ownPool ? "yes (the client's destination attributes)" : fits ? "no (CVPixelBufferPoolCreate failed)"
                                     : "no (the client's format or size is not the picture's: the session's pool, VideoToolbox converts)");
     }
+    CFRelease(attrs);
     if (dst) CFRelease(dst);
     CFMutableDictionaryRef col = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     // colour description and HDR metadata from the format description (the extension keys are the attachment keys), as
