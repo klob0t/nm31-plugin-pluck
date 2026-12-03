@@ -1,0 +1,118 @@
+name: Build NVMTLDriver Release
+
+on:
+  push:
+    branches:
+      - pluck-highdelay-3.1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-plugin-release:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 and inspect SDK
+        run: |
+          if [ -d /Applications/Xcode_26.5.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --show-sdk-version
+          xcrun --show-sdk-path
+
+      - name: Shallow-clone Vulkan-Headers
+        run: |
+          rm -rf "$RUNNER_TEMP/Vulkan-Headers"
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/Vulkan-Headers"
+
+      - name: Compile NVMTLDriver (Release, minos 15.0)
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cd plugin
+          if ! xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 -DNVMTL_RELEASE=1 \
+            -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -I"$RUNNER_TEMP/Vulkan-Headers/include" -o "$RUNNER_TEMP/out/NVMTLDriver" \
+            NVMTLDevice.m nvmtl_dlss.c dlss/elfhost.c dlss/lnxlibc.c \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework MetalFX -liconv \
+            2>"$RUNNER_TEMP/out/build.err"; then
+            echo "=== Compile failed ==="
+            cat "$RUNNER_TEMP/out/build.err"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/out/build.err"
+
+      - name: Check warning ceiling
+        run: |
+          warn_count=$(grep -c ': warning:' "$RUNNER_TEMP/out/build.err" || true)
+          bash build/warn_ceiling.sh plugin "$warn_count" "$RUNNER_TEMP/out/build.err"
+
+      - name: Verify deployment target (minos 15.0)
+        run: |
+          vtool -show-build "$RUNNER_TEMP/out/NVMTLDriver"
+          minos=$(vtool -show-build "$RUNNER_TEMP/out/NVMTLDriver" | awk '/minos/{print $2; exit}')
+          [ "$minos" = "15.0" ] || { echo "STOP: minos $minos, not 15.0"; exit 1; }
+
+      - name: Ad-hoc codesign and verify
+        run: |
+          codesign --force --sign - --timestamp=none "$RUNNER_TEMP/out/NVMTLDriver"
+          codesign --verify --strict --verbose=2 "$RUNNER_TEMP/out/NVMTLDriver"
+
+      - name: Verify live feature markers (0 missing, 0 leaked)
+        run: |
+          miss=0
+          while IFS='|' read -r feat pat; do
+            [ -z "$feat" ] && continue
+            n=$(strings -a "$RUNNER_TEMP/out/NVMTLDriver" | grep -c -- "$pat" || true)
+            case "$feat" in
+              "fps file"|"passtime instrument")
+                if [ "$n" -eq 0 ]; then
+                  echo "  OK (release stripped): $feat ($pat)"
+                else
+                  echo "  LEAKED diagnostic $feat ($pat): count=$n"
+                  miss=$((miss+1))
+                fi
+                continue
+                ;;
+            esac
+            if [ "$n" -ge 1 ]; then
+              echo "  OK: $feat ($pat): count=$n"
+            else
+              echo "  MISSING $feat ($pat)"
+              miss=$((miss+1))
+            fi
+          done <<'M'
+          vendor compiler lane (NVIDIAShared)|NVIDIAShared
+          SASS dispatch on NVK (sasspipe)|nvmtl_nvk_dispatch_sass_v1
+          vendor variant (Apple MTLCompiler handshake)|vendor variant
+          bindless-all heap slots|bindless-all - textures reach shaders
+          dirty-only bindings|NVMTL_NO_DIRTYONLY
+          fullclear (Apple whole-attachment clear)|begin_render: fullclear
+          per-stage binding mask (gfx-bmask)|gmask
+          fps file|nvmtl-fps-
+          passtime instrument|nvmtl-passtime-request
+          library key memo (xlate)|library key memo: hit
+          res2-evict (Apple order: newest wins the card)|on the allocating thread
+          DLSS behind the MetalFX temporal scaler|served by DLSS
+          M
+          echo "markers-missing=$miss"
+          [ "$miss" -eq 0 ] || { echo "STOP: marker check failed"; exit 6; }
+
+      - name: Generate SHA-256
+        run: |
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 NVMTLDriver > sha256.txt && cat sha256.txt)
+
+      - name: Upload NVMTLDriver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvmtldriver-release-pluck
+          path: |
+            ${{ runner.temp }}/out/NVMTLDriver
+            ${{ runner.temp }}/out/build.err
+            ${{ runner.temp }}/out/sha256.txt
+          if-no-files-found: error
