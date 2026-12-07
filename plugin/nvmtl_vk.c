@@ -6294,6 +6294,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     nvmtl_spirv_texel_mask(cs, n, out->tbm[0]); memset(out->tbm[1], 0, sizeof out->tbm[1]);
     out->tbany = (out->tbm[0][0] | out->tbm[0][1] | out->tbm[0][2] | out->tbm[0][3]) != 0;
     out->lin = nvmtl_spirv_has_specid(cs, n / 4, 3);
+    out->tail_guard = nvmtl_spirv_has_specid(cs, n / 4, 4);
     out->bmask_ok = (uint32_t)nvmtl_spirv_bmask(cs, n, out->bmask);
     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
@@ -7195,6 +7196,13 @@ static void nvmtl_dt_collect(nvk_cmdbuf *c)
     free(c->dt); c->dt = NULL;
 }
 
+static int nvmtl_tail_guard_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_NO_TAIL_GUARD"); on = !(e && *e && e[0] != '0'); }
+    return on;
+}
+
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
@@ -7204,18 +7212,27 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
     if (!s[0] || !s[1]) { c->nobind = 1; return; }
     c->nobind = 0;
+    const int use_tail_guard = p->tail_guard && nvmtl_tail_guard_on() && !(threads[0] & 0x80000000u)
+        && (uint64_t)groups[0] * tg[0] <= UINT32_MAX
+        && (uint64_t)groups[1] * tg[1] <= UINT32_MAX
+        && (uint64_t)groups[2] * tg[2] <= UINT32_MAX;
+    const uint32_t mask_end = use_tail_guard ? 1u : 8u;
     int bound = 0;
-    for (uint32_t mask = 0; mask < 8; mask++) {
+    for (uint32_t mask = 0; mask < mask_end; mask++) {
         uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 }; int nonempty = 1;
-        for (int d = 0; d < 3; d++) {
-            uint32_t full = threads[d] / tg[d], tail = threads[d] % tg[d];
-            local[d] = tg[d]; gc[d] = 0;
-            if (!(mask & (1u << d))) gc[d] = full;
-            else if (!tail) nonempty = 0;
-            else { local[d] = tail; gc[d] = 1; tbase[d] = full * tg[d]; gbase[d] = full; }
-            if (!gc[d]) nonempty = 0;
+        if (use_tail_guard) {
+            for (int d = 0; d < 3; d++) { local[d] = tg[d]; gc[d] = groups[d]; }
+        } else {
+            for (int d = 0; d < 3; d++) {
+                uint32_t full = threads[d] / tg[d], tail = threads[d] % tg[d];
+                local[d] = tg[d]; gc[d] = 0;
+                if (!(mask & (1u << d))) gc[d] = full;
+                else if (!tail) nonempty = 0;
+                else { local[d] = tail; gc[d] = 1; tbase[d] = full * tg[d]; gbase[d] = full; }
+                if (!gc[d]) nonempty = 0;
+            }
+            if (!nonempty) continue;
         }
-        if (!nonempty) continue;
         VkPipeline vp = nvmtl_compute_variant(p, local);
         if (!vp) { c->skipped++; continue; }
         pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp);
